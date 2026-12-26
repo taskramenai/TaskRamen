@@ -126,6 +126,22 @@ except Exception:
 ' 2>/dev/null
 }
 
+# Fingerprint existing credential files (mtime + size + content hash) so login
+# re-auth can tell when `claude auth login` actually overwrote an already-present
+# expired credentials.json rather than breaking on the stale file at t=1s.
+_creds_fingerprint() {
+    local f out=""
+    for f in "$HOME/.claude/.credentials.json" "$HOME/.claude/credentials.json" \
+             "${CLAUDE_HOME:-}/.claude/.credentials.json" "${CLAUDE_HOME:-}/.claude/credentials.json"; do
+        [[ -s "$f" ]] || continue
+        out+=$(stat -c '%Y:%s' "$f" 2>/dev/null || true)
+        out+=":"
+        out+=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1 || true)
+        out+=";"
+    done
+    printf '%s' "$out"
+}
+
 # Pre-seed onboarding flags so the interactive `claude` TUI does not stop on the
 # theme picker or welcome screen before reaching login. Also used post-auth on
 # the token path (theme is harmless there). Idempotent.
@@ -381,9 +397,9 @@ _claude_auth_tmux() {
                 echo "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] capture file does NOT exist at $capture_file" >> "$LOG_FILE"
             fi
         }
-        ui_warn "Could not capture OAuth URL from claude setup-token — falling back to manual method" >&2
+        ui_warn "Could not capture OAuth URL from claude — falling back / aborting attempt" >&2
         tmux -L "$auth_socket" kill-session -t "$auth_session" 2>/dev/null || true
-        return 1
+        return 3
     fi
 
     [[ -n "${LOG_FILE:-}" ]] && echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Captured OAuth URL (len=${#url}): ${url:0:80}..." >> "$LOG_FILE"
@@ -392,6 +408,7 @@ _claude_auth_tmux() {
     # Send URL as monospace (tap-to-copy) instead of clickable link.
     # User must paste into a browser where they're logged in to Claude.ai.
     local _tg_title="🔐 *Activate Claude*"
+    [[ -n "${CLAUDE_AUTH_AUTO:-}" ]] && _tg_title="🔐 *Re\\-authenticate Claude*"
     send_tg "${_tg_title}
 
 Copy and paste this link into a browser where you are logged in to Claude\\.ai:
@@ -405,15 +422,22 @@ After approving, the page shows a code\\. Copy and paste it here 👇" "Markdown
     ui_info "Waiting for auth code from Telegram..." >&2
 
     # Wait for user to send the code
+    local _reply_timeout="${CLAUDE_AUTH_TIMEOUT:-300}"
+    [[ "$_reply_timeout" =~ ^[1-9][0-9]*$ ]] || _reply_timeout=300
     local code
-    code=$(wait_for_reply 300) || true
-    code=$(echo "$code" | xargs)
+    code=$(wait_for_reply "$_reply_timeout") || true
+    code=$(printf '%s' "$code" | tr -d '[:space:]')
 
     if [[ -z "$code" ]]; then
         ui_warn "No code received within timeout." >&2
         tmux -L "$auth_socket" kill-session -t "$auth_session" 2>/dev/null || true
-        send_tg "⚠️ No code received within 5 minutes. Please re-run the installer." "Markdown"
-        return 1
+        if [[ -n "${CLAUDE_AUTH_AUTO:-}" ]]; then
+            local _mins=$(( (_reply_timeout + 59) / 60 ))
+            send_tg "⏳ No code received within ${_mins} minutes. Reply *reauth* whenever you're ready to try again (or use the tray)." "Markdown"
+        else
+            send_tg "⚠️ No code received within 5 minutes. Please re-run the installer." "Markdown"
+        fi
+        return 2
     fi
 
     # Scrub the user's message bearing the auth code from Telegram (chat history
@@ -421,8 +445,13 @@ After approving, the page shows a code\\. Copy and paste it here 👇" "Markdown
     # ensures no credential-bearing message lingers in the chat.
     tg_scrub_last_sensitive
 
-    send_tg "✅ Code received\! Injecting into claude setup\-token now\.\.\." "MarkdownV2"
-    ui_info "Injecting code into claude setup-token..." >&2
+    if [ "$mode" = login ]; then
+        send_tg "✅ Code received\! Completing Claude login now\.\.\." "MarkdownV2"
+        ui_info "Injecting code into Claude login..." >&2
+    else
+        send_tg "✅ Code received\! Injecting into claude setup\-token now\.\.\." "MarkdownV2"
+        ui_info "Injecting code into claude setup-token..." >&2
+    fi
 
     # Log unexpected code format but don't warn the user — it works anyway
     if [[ ! "$code" =~ ^[A-Za-z0-9_\-#]{20,}$ ]]; then
@@ -439,6 +468,11 @@ After approving, the page shows a code\\. Copy and paste it here 👇" "Markdown
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Injecting code via send-keys -l" >> "$LOG_FILE"
     }
 
+    # Snapshot credentials before code injection so login re-auth can tell when
+    # `claude auth login` actually writes fresh credentials over an expired file.
+    local _pre_creds_fp=""
+    [ "$mode" = login ] && _pre_creds_fp=$(_creds_fingerprint)
+
     # Use -l (literal) flag so tmux sends the string character-by-character without any
     # key-name interpretation. Inject the code then press Enter.
     tmux -L "$auth_socket" send-keys -l -t "$auth_session" "$code" 2>/dev/null || true
@@ -448,19 +482,30 @@ After approving, the page shows a code\\. Copy and paste it here 👇" "Markdown
     # The interactive login writes ~/.claude/.credentials.json; setup-token never
     # does. We do NOT switch modes on a mere file touch — a partial/stale creds
     # file must not flip the system into a broken login — so after the file shows
-    # up we verify with `auth status` (a few retries let a mid-write file settle).
-    # Returns via status code only (no token to echo); the EXIT trap (this helper
-    # always runs inside a subshell) reclaims the tmux server + capture file.
+    # up (or updates over an expired file) we verify with `auth status` (a few
+    # retries let a mid-write file settle). Returns via status code only (no
+    # token to echo); the EXIT trap (this helper always runs inside a subshell)
+    # reclaims the tmux server + capture file.
     if [ "$mode" = login ]; then
-        local have_creds=false _p
+        local have_creds=false _p _cur_fp
         for _p in $(seq 1 45); do
             sleep 1
             local _pane2; _pane2=$(_strip_ansi "$(tmux -L "$auth_socket" capture-pane -t "$auth_session" -p -S - 2>/dev/null || echo "")")
             _dismiss_login_prompt "$auth_socket" "$auth_session" "$_pane2"
-            if taskramen_creds_present; then have_creds=true; break; fi
+            _cur_fp=$(_creds_fingerprint)
+            if taskramen_creds_present && { [[ -z "$_pre_creds_fp" ]] || [[ "$_cur_fp" != "$_pre_creds_fp" ]]; }; then
+                have_creds=true
+                break
+            fi
         done
         if ! $have_creds; then
-            ui_warn "credentials.json did not appear after 45s — login did not complete." >&2
+            # Fallback in case creds updated with an identical fingerprint or
+            # auth already validated before the file settled.
+            if taskramen_creds_present && [ "$(_login_status)" = "True" ]; then
+                ui_ok "Interactive login established and verified." >&2
+                return 0
+            fi
+            ui_warn "credentials.json did not appear/update after 45s — login did not complete." >&2
             return 1
         fi
         local _v
@@ -659,8 +704,16 @@ claude_auth() {
     # the `_claude_auth_tmux` call below because that helper runs in a
     # `$()` subshell (line 640), so its `trap - EXIT INT TERM` (line
     # 305) only affects the subshell — our outer trap is preserved.
-    touch /tmp/claude_auth_alert_sent 2>/dev/null || true
-    trap 'rm -f /tmp/claude_auth_alert_sent 2>/dev/null || true' EXIT INT TERM
+    touch /tmp/claude_reauth_in_progress 2>/dev/null || true
+    if [[ -n "${CLAUDE_AUTH_AUTO:-}" ]]; then
+        # When triggered by monitor.sh's Telegram `reauth` listener, monitor
+        # owns /tmp/claude_auth_alert_sent so a timeout/failure stays in the
+        # expired waiting state; only clean our in-progress marker on exit.
+        trap 'rm -f /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT INT TERM
+    else
+        touch /tmp/claude_auth_alert_sent 2>/dev/null || true
+        trap 'rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT INT TERM
+    fi
     local _bot_pid_file="$HOME/.claude/channels/telegram/bot.pid"
     if [[ -f "$_bot_pid_file" ]]; then
         local _bot_pid
@@ -678,6 +731,17 @@ claude_auth() {
     pkill -f "bun.*telegram.*server\.ts" 2>/dev/null || true
     pkill -f "bun.*external_plugins/telegram.*start" 2>/dev/null || true
     sleep 1
+    # Wait briefly for Telegram to release the killed poller's exclusive
+    # getUpdates lock so wait_for_reply doesn't hit 409 Conflict immediately.
+    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+        local _tg_i _tg_http
+        for _tg_i in $(seq 1 10); do
+            _tg_http=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&limit=1" 2>/dev/null)
+            [[ "$_tg_http" != "409" ]] && break
+            sleep 1
+        done
+    fi
 
     # ── Check if existing token is valid ──────────────────────────────────────
     local existing_token="${CLAUDE_CODE_OAUTH_TOKEN:-}"
@@ -912,9 +976,10 @@ except Exception:
                 # running yet; entrypoint.sh starts it after install.sh
                 # exits, and starting it early would conflict.
                 if [[ -z "${LOG_FILE:-}" ]]; then
+                    date +%s > "${PLANNED_RESTART_STAMP:-/tmp/claude_planned_restart}" 2>/dev/null || true
                     pkill -TERM -f 'claude.*--channels' 2>/dev/null || true
                 fi
-                rm -f /tmp/claude_auth_alert_sent 2>/dev/null || true
+                rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress /tmp/claude_reauth_offset /tmp/claude_reauth_remind_last 2>/dev/null || true
                 return 0
             fi
             ui_blank
@@ -982,13 +1047,28 @@ except Exception:
             # (2) the Telegram poller was quiesced once above and is restored once
             # after success (the shared restart at the end) — there is no failure
             # path that could return early and leave the poller dead.
-            local _attempt=0
+            local _max_attempts="${CLAUDE_AUTH_MAX_ATTEMPTS:-0}"
+            local _attempt=0 _rc=0
             while true; do
                 _attempt=$((_attempt + 1))
                 [[ -n "${LOG_FILE:-}" ]] && echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Claude login tmux attempt $_attempt" >> "$LOG_FILE"
                 # Subshell so _claude_auth_tmux's EXIT trap is scoped to it — the
                 # same isolation the token path gets from `$(_claude_auth_tmux)`.
-                if ( _claude_auth_tmux login ); then break; fi
+                _rc=0
+                ( _claude_auth_tmux login ) || _rc=$?
+                if [ "$_rc" -eq 0 ]; then break; fi
+                if [[ "$_max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+                    if [ "$_rc" -eq 2 ]; then
+                        # User timed out — _claude_auth_tmux already notified them.
+                        return 2
+                    elif [ "$_rc" -eq 3 ]; then
+                        send_tg "❌ Re-authentication failed — could not get the login link. Reply *reauth* to try again (or use the tray)." "Markdown"
+                        return 3
+                    elif [ "$_attempt" -ge "$_max_attempts" ]; then
+                        send_tg "❌ Login didn't complete after ${_max_attempts} attempts. Reply *reauth* to try again (or use the tray)." "Markdown"
+                        return 1
+                    fi
+                fi
                 ui_warn "Login did not complete. Retrying..."
                 send_tg "⚠️ Login didn't complete. Let's try again." "Markdown"
             done
@@ -1127,7 +1207,10 @@ except Exception:
     # installer context —
     # entrypoint.sh starts claudebot after install.sh exits, and
     # starting it early would conflict with that line.
-    if [[ -z "${LOG_FILE:-}" ]]; then
+    if [[ -z "${LOG_FILE:-}" && -z "${CLAUDE_AUTH_SKIP_RESTART:-}" ]]; then
+        # Stamp planned restart so monitor.sh TASK 2 doesn't fire a false
+        # "Claude appears frozen" alert during the brief restart window.
+        date +%s > "${PLANNED_RESTART_STAMP:-/tmp/claude_planned_restart}" 2>/dev/null || true
         if [[ -f /.dockerenv || "${CONTAINER:-}" == "true" ]]; then
             tmux -L claudebot kill-session -t claudebot 2>/dev/null || true
             sleep 2
@@ -1137,5 +1220,5 @@ except Exception:
             sudo systemctl restart claudebot.service >/dev/null 2>&1 || true
         fi
     fi
-    rm -f /tmp/claude_auth_alert_sent 2>/dev/null || true
+    rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress /tmp/claude_reauth_offset /tmp/claude_reauth_remind_last 2>/dev/null || true
 }
