@@ -704,24 +704,33 @@ claude_auth() {
     # the `_claude_auth_tmux` call below because that helper runs in a
     # `$()` subshell (line 640), so its `trap - EXIT INT TERM` (line
     # 305) only affects the subshell — our outer trap is preserved.
-    touch /tmp/claude_reauth_in_progress 2>/dev/null || true
-    if [[ -n "${CLAUDE_AUTH_AUTO:-}" ]]; then
-        # When triggered by monitor.sh's Telegram `reauth` listener, monitor
-        # owns /tmp/claude_auth_alert_sent so a timeout/failure stays in the
-        # expired waiting state; only clean our in-progress marker on exit.
-        trap 'rm -f /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT INT TERM
+    local _alert_preexisted=false
+    [[ -f /tmp/claude_auth_alert_sent ]] && _alert_preexisted=true
+    printf '%s %s\n' "${BASHPID:-$$}" "$(date +%s)" > /tmp/claude_reauth_in_progress 2>/dev/null || true
+    if [[ -n "${CLAUDE_AUTH_AUTO:-}" ]] || [[ "$_alert_preexisted" == "true" ]]; then
+        # Preserve /tmp/claude_auth_alert_sent on abort when monitor.sh already
+        # created it (login is still expired, so TASK 5b must keep listening
+        # for "reauth" if the user cancels a tray sign-in). Only remove our
+        # in-progress marker here; successful completion clears both below.
+        trap 'rm -f /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT
     else
         touch /tmp/claude_auth_alert_sent 2>/dev/null || true
-        trap 'rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT INT TERM
+        trap 'rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress 2>/dev/null || true' EXIT
     fi
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     local _bot_pid_file="$HOME/.claude/channels/telegram/bot.pid"
     if [[ -f "$_bot_pid_file" ]]; then
         local _bot_pid
-        _bot_pid=$(cat "$_bot_pid_file" 2>/dev/null)
-        if [[ -n "$_bot_pid" ]] && kill -0 "$_bot_pid" 2>/dev/null; then
+        _bot_pid=$(cat "$_bot_pid_file" 2>/dev/null | tr -d '[:space:]')
+        # Verify the PID actually belongs to the Telegram poller (server.ts)
+        # before signalling, so a recycled PID cannot kill an unrelated process.
+        if [[ "$_bot_pid" =~ ^[0-9]+$ ]] && kill -0 "$_bot_pid" 2>/dev/null \
+           && tr '\0' ' ' < "/proc/$_bot_pid/cmdline" 2>/dev/null | grep -q "server\.ts"; then
             kill "$_bot_pid" 2>/dev/null || true
             sleep 2
-            if kill -0 "$_bot_pid" 2>/dev/null; then
+            if kill -0 "$_bot_pid" 2>/dev/null \
+               && tr '\0' ' ' < "/proc/$_bot_pid/cmdline" 2>/dev/null | grep -q "server\.ts"; then
                 kill -9 "$_bot_pid" 2>/dev/null || true
                 sleep 1
             fi
