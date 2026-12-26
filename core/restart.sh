@@ -43,13 +43,35 @@ case "$MODE" in
         ;;
 esac
 
-# ── Self-detach (see header) ─────────────────────────────────────────────────
+# ── Self-detach + exclusive lock (see header) ────────────────────────────────
+# Hold an exclusive lock across the entire restart (Claude stop + up to 240s
+# readiness wait + Chrome bounce) so overlapping triggers cannot kill a
+# starting Claude or race on Chrome display :99 / CDP :9222. `-o` closes the
+# lock fd before exec'ing bash so detached grandchildren (Chrome/Xvfb) never
+# inherit and permanently hold the lock.
+RESTART_LOCK="${RESTART_LOCK:-/tmp/claude_restart.lock}"
 if [[ "${RESTART_DETACHED:-}" != "1" ]]; then
     # Subshell around the redirect so a failing `>>"$LOG"` can't leak its error
     # to the terminal: the redirection failure is reported before a trailing
     # `2>/dev/null` would take effect, so the suppression must wrap the whole thing.
     if ( : >>"$LOG" ) 2>/dev/null; then LOGDEST="$LOG"; else LOGDEST=/dev/null; fi
-    RESTART_DETACHED=1 setsid bash "$0" "$MODE" </dev/null >>"$LOGDEST" 2>&1 &
+    RESTART_DETACHED=1 RESTART_LOCK="$RESTART_LOCK" setsid bash -c '
+        flock -n -o -E 99 "$1" bash "$2" "$3"
+        rc=$?
+        if [ "$rc" -eq 99 ]; then
+            echo "[restart] Skipped ($3): another restart is already in progress ($(date))"
+            if [[ -f "$CLAUDE_HOME/core/env-loader.sh" ]]; then
+                source "$CLAUDE_HOME/core/env-loader.sh"; load_env
+            elif [[ -f "$CLAUDE_HOME/.env" ]]; then
+                source "$CLAUDE_HOME/.env" 2>/dev/null || true
+            fi
+            if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+                curl -s --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                    -d chat_id="${TELEGRAM_CHAT_ID}" \
+                    --data-urlencode "text=⏳ A restart is already in progress — please wait for it to finish." >/dev/null 2>&1 || true
+            fi
+        fi
+    ' _ "$RESTART_LOCK" "$0" "$MODE" </dev/null >>"$LOGDEST" 2>&1 &
     if [[ "$LOGDEST" != "/dev/null" ]]; then
         echo "restart ($MODE) dispatched as detached pid $! -- watch progress in $LOG"
     else

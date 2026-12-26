@@ -476,6 +476,16 @@ while true; do
     # intercept (idempotent, non-fatal; covers fresh plugin installs/updates).
     [[ -x "$CLAUDE_HOME/core/patch-tg-plugin.sh" ]] && "$CLAUDE_HOME/core/patch-tg-plugin.sh" || true
 
+    # Refresh only FORCE_RESTART_TRIGGER from .env on each relaunch so edits or
+    # disabling take effect without re-running a full load_env (which could
+    # re-export CLAUDE_CODE_OAUTH_TOKEN in login mode).
+    unset FORCE_RESTART_TRIGGER
+    if declare -F load_env >/dev/null 2>&1; then
+        if _fr_val=$(load_env; [[ -n "${FORCE_RESTART_TRIGGER+x}" ]] && printf '%s' "$FORCE_RESTART_TRIGGER"); then
+            export FORCE_RESTART_TRIGGER="$_fr_val"
+        fi
+    fi
+
     # Start each session with a fresh MCP debug log so a previous session's
     # connection failure can't linger and false-trip monitor.sh TASK 8 (#348).
     : > "$MCP_DEBUG_LOG" 2>/dev/null || true

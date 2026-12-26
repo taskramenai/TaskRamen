@@ -56,10 +56,11 @@ _patch_one() {
         cp "$target" "${target}.orig" 2>/dev/null || true
     fi
 
-    if ! python3 - "$target" <<'PYEOF'
-import re, sys
+    if ! python3 - "$target" "$CLAUDE_HOME" <<'PYEOF'
+import json, re, sys
 
 path = sys.argv[1]
+claude_home = sys.argv[2]
 with open(path, "r", encoding="utf-8") as f:
     src = f.read()
 
@@ -67,13 +68,48 @@ MARKER = "// [taskramen:force-restart]"
 if MARKER in src:
     sys.exit(0)
 
+ch_literal = json.dumps(claude_home)
+
 def build_block(indent: str) -> str:
     lines = [
-        f"{indent}{MARKER} Bypass Claude when the user sends the emergency restart phrase.",
-        f"{indent}// Runs after gate(ctx), so only allowFrom-approved senders can trigger it.",
-        f"{indent}const _trForceRestartRaw = process.env.FORCE_RESTART_TRIGGER",
+        f"{indent}{MARKER} Bypass Claude when an allowFrom-approved sender sends the emergency restart phrase.",
+        f"{indent}// Checks access.allowFrom (not just gate()) so open-group members cannot trigger a restart,",
+        f"{indent}// reads FORCE_RESTART_TRIGGER live from .env so edits/disabling take effect immediately,",
+        f"{indent}// and skips update_ids already handled by monitor.sh's dead-poller fallback.",
+        f"{indent}let _trForceRestartRaw: string | undefined = process.env.FORCE_RESTART_TRIGGER",
+        f"{indent}try {{",
+        f"{indent}  const _trEnvPath = `${{process.env.CLAUDE_HOME || {ch_literal}}}/.env`",
+        f"{indent}  const _trEnvText = await Bun.file(_trEnvPath).text()",
+        f"{indent}  let _trFound = false",
+        f"{indent}  for (const _trLine of _trEnvText.split(/\\r?\\n/)) {{",
+        f"{indent}    const _trTrim = _trLine.trim()",
+        f"{indent}    if (!_trTrim || _trTrim.startsWith('#')) continue",
+        f"{indent}    const _trM = /^(?:export\\s+)?FORCE_RESTART_TRIGGER\\s*=\\s*(.*)$/.exec(_trTrim)",
+        f"{indent}    if (!_trM) continue",
+        f"{indent}    _trFound = true",
+        f"{indent}    let _trVal = _trM[1]!.trim()",
+        f"{indent}    if ((_trVal.startsWith(\"'\") && _trVal.endsWith(\"'\")) || (_trVal.startsWith('\"') && _trVal.endsWith('\"'))) {{",
+        f"{indent}      _trVal = _trVal.slice(1, -1)",
+        f"{indent}    }} else {{",
+        f"{indent}      _trVal = _trVal.replace(/\\s+#.*$/, '').trim()",
+        f"{indent}    }}",
+        f"{indent}    _trForceRestartRaw = _trVal",
+        f"{indent}  }}",
+        f"{indent}  if (!_trFound) _trForceRestartRaw = undefined",
+        f"{indent}}} catch {{}}",
         f"{indent}const _trForceRestartTrigger = (_trForceRestartRaw === undefined ? 'restartforce321' : _trForceRestartRaw).trim().toLowerCase()",
-        f"{indent}if (_trForceRestartTrigger && text.trim().toLowerCase() === _trForceRestartTrigger) {{",
+        f"{indent}if (_trForceRestartTrigger && access.allowFrom.includes(String(ctx.from?.id)) && text.trim().toLowerCase() === _trForceRestartTrigger) {{",
+        f"{indent}  let _trHandledId = 0",
+        f"{indent}  try {{",
+        f"{indent}    _trHandledId = parseInt((await Bun.file('/tmp/claude_force_restart_handled_update_id').text()).trim(), 10) || 0",
+        f"{indent}  }} catch {{}}",
+        f"{indent}  const _trUpdId = typeof ctx.update?.update_id === 'number' ? ctx.update.update_id : 0",
+        f"{indent}  if (_trUpdId > 0 && _trUpdId <= _trHandledId) {{",
+        f"{indent}    return",
+        f"{indent}  }}",
+        f"{indent}  if (_trUpdId > 0) {{",
+        f"{indent}    await Bun.write('/tmp/claude_force_restart_handled_update_id', `${{_trUpdId}}\\n`).catch(() => {{}})",
+        f"{indent}  }}",
         f"{indent}  await Bun.write('/tmp/claude_force_restart_requested', `${{Date.now()}}\\n`).catch(() => {{}})",
         f"{indent}  await ctx.reply('⚡ Force-restart command received — handing off to watchdog...').catch(() => {{}})",
         f"{indent}  return",
@@ -83,7 +119,7 @@ def build_block(indent: str) -> str:
     return "\n".join(lines) + "\n"
 
 # Primary anchor: right before permission-reply intercept in handleInbound()
-# (after gate(ctx) has already dropped any non-allowlisted sender).
+# (after gate(ctx) and `const access = result.access`).
 m = re.search(r'^([ \t]*)const permMatch = PERMISSION_REPLY_RE\.exec\(text\)[ \t]*$', src, re.MULTILINE)
 if m:
     block = build_block(m.group(1))
