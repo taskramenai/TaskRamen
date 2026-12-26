@@ -34,7 +34,7 @@ send_tg() {
     fi
 
     local response
-    response=$(curl -s -X POST "$url" \
+    response=$(curl -s --max-time 15 -X POST "$url" \
         -H "Content-Type: application/json" \
         -d "$json_body" \
         2>/dev/null)
@@ -50,7 +50,8 @@ send_tg() {
 # Fetches updates from Telegram. Echoes the raw JSON response.
 tg_get_updates() {
     local offset="${1:-0}"
-    curl -s "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=${TG_POLL_TIMEOUT}&offset=${offset}" \
+    curl -s --max-time $((TG_POLL_TIMEOUT + 10)) \
+        "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=${TG_POLL_TIMEOUT}&offset=${offset}" \
         2>/dev/null
 }
 
@@ -104,7 +105,7 @@ wait_for_reply() {
 
     # Drain any stale updates first (use current update_id + 1 as offset)
     local drain
-    drain=$(curl -s "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=1&offset=-1" 2>/dev/null)
+    drain=$(curl -s --max-time 10 "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=1&offset=-1" 2>/dev/null)
     local last_id
     last_id=$(echo "$drain" | python3 -c '
 import json, sys
@@ -114,7 +115,8 @@ if res:
     print(res[-1]["update_id"] + 1)
 else:
     print(0)
-' 2>/dev/null)
+' 2>/dev/null || echo "0")
+    [[ "$last_id" =~ ^[0-9]+$ ]] || last_id=0
     offset="$last_id"
 
     while [[ $(date +%s) -lt $deadline ]]; do
@@ -174,7 +176,7 @@ elif next_off is not None:
             local text
             text=$(echo "$result" | cut -d'|' -f3- | sed 's/^ //')
             # Acknowledge (advance offset)
-            curl -s "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=1&offset=${new_offset}" \
+            curl -s --max-time 10 "${TG_API_BASE}${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=1&offset=${new_offset}" \
                 >/dev/null 2>&1
             # Record this message's id + the advanced offset so callers that
             # handle secrets (auth codes, tokens) can scrub it from the chat and
@@ -184,6 +186,10 @@ elif next_off is not None:
             { echo "$msg_id" > "$HOME/.claude/tg_last_message_id"; echo "$new_offset" > "$HOME/.claude/tg_last_update_offset"; } 2>/dev/null || true
             echo "$text"
             return 0
+        else
+            # Back off briefly on empty/error responses (e.g. HTTP 409 or offline)
+            # so a fast-failing curl cannot hot-spin until deadline.
+            sleep 2
         fi
     done
     return 1

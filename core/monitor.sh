@@ -882,6 +882,217 @@ _reset_dialog_state() {
     dialog_prev_pane=""
 }
 
+# ── Direct Telegram `reauth` listener helpers (login mode expiry) ─────────────
+# When interactive login (#6) expires, Claude cannot respond to Telegram anyway,
+# while its Telegram plugin still holds Telegram's exclusive getUpdates lock.
+# Quiescing the plugin lets monitor.sh read the user's "reauth" reply directly
+# via non-blocking getUpdates?timeout=0 on each 60s loop iteration, then launch
+# the existing install/claude-auth.sh (`claude_auth login`) flow on demand.
+REAUTH_OFFSET_FILE="/tmp/claude_reauth_offset"
+REAUTH_REMIND_STAMP="/tmp/claude_reauth_remind_last"
+REAUTH_REMIND_COOLDOWN=300  # remind at most once per 5 min on non-"reauth" messages
+REAUTH_IN_PROGRESS_FILE="${REAUTH_IN_PROGRESS_FILE:-/tmp/claude_reauth_in_progress}"
+REAUTH_IN_PROGRESS_MAX_AGE="${REAUTH_IN_PROGRESS_MAX_AGE:-2400}"  # 40 min ceiling (3x10m + margin)
+
+_reauth_mark_in_progress() {
+    printf '%s %s\n' "${BASHPID:-$$}" "$(date +%s)" > "$REAUTH_IN_PROGRESS_FILE" 2>/dev/null || true
+}
+
+# True (0) only when a LIVE, non-stale reauth flow owns $REAUTH_IN_PROGRESS_FILE.
+# Automatically clears markers left behind by a SIGKILL'd/OOM'd sign-in flow so
+# TASK 5b and TASK 2 can never be wedged permanently.
+_reauth_in_progress() {
+    [ -f "$REAUTH_IN_PROGRESS_FILE" ] || return 1
+    local owner_pid="" stamp="" now age
+    read -r owner_pid stamp _ < "$REAUTH_IN_PROGRESS_FILE" 2>/dev/null || true
+    if [[ "$owner_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+        log_monitor "TASK=auth STATUS=warn DETAILS=\"clearing stale claude_reauth_in_progress (owner PID $owner_pid dead)\""
+        rm -f "$REAUTH_IN_PROGRESS_FILE" 2>/dev/null || true
+        return 1
+    fi
+    now=$(date +%s)
+    if [[ "$stamp" =~ ^[0-9]+$ ]]; then
+        age=$((now - stamp))
+    else
+        age=$(file_age_sec "$REAUTH_IN_PROGRESS_FILE")
+    fi
+    if [ "$age" -gt "$REAUTH_IN_PROGRESS_MAX_AGE" ]; then
+        log_monitor "TASK=auth STATUS=warn DETAILS=\"clearing stale claude_reauth_in_progress (age ${age}s > ${REAUTH_IN_PROGRESS_MAX_AGE}s)\""
+        rm -f "$REAUTH_IN_PROGRESS_FILE" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# Clear any orphaned in-progress marker left over before monitor startup.
+_reauth_in_progress >/dev/null 2>&1 || true
+
+# Probe interactive login (#6) status with CLAUDE_CODE_OAUTH_TOKEN stripped.
+# Echoes "True", "False", or "" (timeout / unparseable).
+_probe_login_auth_status() {
+    [ -n "$CLAUDE_BIN" ] || return 1
+    local out ec
+    out=$(env -u CLAUDE_CODE_OAUTH_TOKEN timeout 30 $CLAUDE_BIN auth status 2>/dev/null)
+    ec=$?
+    [ "$ec" -eq 124 ] && return 1
+    echo "$out" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("loggedIn", False))
+except Exception:
+    pass
+' 2>/dev/null
+}
+
+_quiesce_tg_poller() {
+    local pid_file="$HOME/.claude/channels/telegram/bot.pid"
+    local killed=false pid
+    if [[ -f "$pid_file" ]]; then
+        pid=$(cat "$pid_file" 2>/dev/null | tr -d '[:space:]')
+        # Verify the PID actually belongs to the Telegram poller (server.ts)
+        # before signalling, matching TASK 3 so a recycled PID cannot kill an
+        # unrelated process.
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null \
+           && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "server\.ts"; then
+            kill "$pid" 2>/dev/null || true
+            killed=true
+            sleep 2
+            if kill -0 "$pid" 2>/dev/null \
+               && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "server\.ts"; then
+                kill -9 "$pid" 2>/dev/null || true
+                sleep 1
+            fi
+        fi
+        rm -f "$pid_file" 2>/dev/null || true
+    fi
+    if pkill -f "bun.*telegram.*server\.ts" 2>/dev/null; then killed=true; fi
+    if pkill -f "bun.*external_plugins/telegram.*start" 2>/dev/null; then killed=true; fi
+    if $killed && [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+        local _i _http
+        for _i in $(seq 1 10); do
+            _http=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&limit=1" 2>/dev/null)
+            [[ "$_http" != "409" ]] && break
+            sleep 1
+        done
+    fi
+}
+
+_reauth_init_offset() {
+    [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]] || return 0
+    local drain off
+    drain=$(curl -s --max-time 10 \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=1&offset=-1" 2>/dev/null) || true
+    off=$(echo "$drain" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit()
+res = d.get("result") if isinstance(d, dict) else None
+if isinstance(res, list) and res and isinstance(res[-1], dict) and isinstance(res[-1].get("update_id"), int):
+    print(res[-1]["update_id"] + 1)
+else:
+    print(0)
+' 2>/dev/null || echo "0")
+    [[ "$off" =~ ^[0-9]+$ ]] || off=0
+    echo "$off" > "$REAUTH_OFFSET_FILE" 2>/dev/null || true
+}
+
+# Non-blocking check for a "reauth" message from TELEGRAM_CHAT_ID.
+# Returns 0 if the user requested reauth, 1 otherwise.
+_reauth_poll_trigger() {
+    [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]] || return 1
+
+    # If a restart (e.g. nightly) respawned Claude's Telegram poller while auth
+    # is still expired, quiesce it again so we keep direct getUpdates access.
+    if [[ -f "$HOME/.claude/channels/telegram/bot.pid" ]] \
+       || pgrep -f "bun.*telegram.*server\.ts" >/dev/null 2>&1; then
+        _quiesce_tg_poller
+    fi
+
+    if [[ ! -f "$REAUTH_OFFSET_FILE" ]]; then
+        _reauth_init_offset
+        return 1
+    fi
+    local offset
+    offset=$(cat "$REAUTH_OFFSET_FILE" 2>/dev/null | tr -d '[:space:]')
+    [[ "$offset" =~ ^[0-9]+$ ]] || offset=0
+
+    local raw http body
+    raw=$(curl -s --max-time 5 -w '\n%{http_code}' \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&offset=${offset}" 2>/dev/null) || return 1
+    http=$(printf '%s\n' "$raw" | tail -n 1)
+    body=$(printf '%s\n' "$raw" | sed '$d')
+
+    if [[ "$http" == "409" ]]; then
+        _quiesce_tg_poller
+        return 1
+    fi
+    [[ "$http" == "200" ]] || return 1
+
+    local parsed
+    parsed=$(printf '%s' "$body" | TG_CHAT_ID="${TELEGRAM_CHAT_ID}" python3 -c '
+import json, os, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit()
+if not isinstance(d, dict) or d.get("ok") is not True:
+    sys.exit()
+want = os.environ.get("TG_CHAT_ID", "").strip()
+next_off = None
+reauth_hit = False
+other_hit = False
+for upd in d.get("result") or []:
+    if not (isinstance(upd, dict) and isinstance(upd.get("update_id"), int)):
+        continue
+    next_off = upd["update_id"] + 1
+    msg = upd.get("message") or upd.get("channel_post")
+    if not (isinstance(msg, dict) and isinstance(msg.get("text"), str)):
+        continue
+    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+    if str(chat.get("id")) != want:
+        continue
+    tok = msg["text"].strip().lstrip("/").lower()
+    if tok in ("reauth", "re-auth"):
+        reauth_hit = True
+    elif tok:
+        other_hit = True
+if next_off is not None:
+    print(f"{next_off}|{1 if reauth_hit else 0}|{1 if other_hit else 0}")
+' 2>/dev/null) || true
+
+    [[ -n "$parsed" ]] || return 1
+
+    local next_off reauth_hit other_hit
+    next_off=$(echo "$parsed" | head -n 1 | cut -d'|' -f1 | tr -d ' ')
+    reauth_hit=$(echo "$parsed" | head -n 1 | cut -d'|' -f2 | tr -d ' ')
+    other_hit=$(echo "$parsed" | head -n 1 | cut -d'|' -f3 | tr -d ' ')
+
+    if [[ "$next_off" =~ ^[0-9]+$ ]]; then
+        echo "$next_off" > "$REAUTH_OFFSET_FILE" 2>/dev/null || true
+        curl -s --max-time 5 \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&offset=${next_off}" \
+            >/dev/null 2>&1 || true
+    fi
+
+    if [[ "$reauth_hit" == "1" ]]; then
+        return 0
+    fi
+
+    if [[ "$other_hit" == "1" ]]; then
+        local rnow rlast
+        rnow=$(date +%s)
+        rlast=$(cat "$REAUTH_REMIND_STAMP" 2>/dev/null); [[ "$rlast" =~ ^[0-9]+$ ]] || rlast=0
+        if [ $((rnow - rlast)) -ge "$REAUTH_REMIND_COOLDOWN" ]; then
+            echo "$rnow" > "$REAUTH_REMIND_STAMP" 2>/dev/null || true
+            send_tg "⚠️ Your Claude login is currently expired, so Claude can't respond yet. Reply *reauth* here to sign in again (or use the tray: Repair → Reauthenticate Claude)."
+        fi
+    fi
+    return 1
+}
+
 while true; do
     iter=$((iter + 1))
     # Gated checks fire on the first iteration (catches startup issues)
@@ -1229,7 +1440,10 @@ while true; do
     fi
 
     # --- TASK 2: FROZEN PING CHECK (5 retries, 2min apart, before restart) ---
-    if is_frozen; then
+    if _reauth_in_progress \
+       || { [ -f /tmp/claude_auth_alert_sent ] && command -v taskramen_auth_mode >/dev/null 2>&1 && [ "$(taskramen_auth_mode)" = "login" ]; }; then
+        log_monitor "TASK=frozen STATUS=skip DETAILS=\"auth expired or reauth in progress\""
+    elif is_frozen; then
         frozen_confirmed=true
         for attempt in 1 2 3 4; do
             log_monitor "TASK=frozen STATUS=warn DETAILS=\"check $attempt/5: $FROZEN_REASON — retrying\""
@@ -1405,7 +1619,7 @@ elif d.get("ok") is False and d.get("error_code") in (401, 403, 404):
         TG_NOPID_COOLDOWN=1800   # don't bounce Claude forever if plugin is permanently broken
         TG_CLAUDE_PID=$(find_claude_pid)
         if [ -z "$TG_CLAUDE_PID" ] || [ -f /tmp/claude_auth_alert_sent ] \
-           || [ -f /tmp/claude_reauth_in_progress ] || [ -f /tmp/google_setup.pid ]; then
+           || _reauth_in_progress || [ -f /tmp/google_setup.pid ]; then
             log_monitor "TASK=tg_plugin STATUS=skip DETAILS=\"no PID file (boot/maintenance)\""
         else
             cl_et=$(ps -o etimes= -p "$TG_CLAUDE_PID" 2>/dev/null | tr -d ' ')
@@ -1556,8 +1770,10 @@ elif d.get("ok") is False and d.get("error_code") in (401, 403, 404):
         mcp_fail_reasons=""
 
         # Telegram. Skipped when the token is invalid — that's TASK 6's domain
-        # and a restart won't fix a bad token (reuses tg_token_valid).
-        if $tg_token_valid && mcp_server_failed "plugin:telegram:telegram"; then
+        # and a restart won't fix a bad token (reuses tg_token_valid) — or while
+        # auth is expired / reauth is active and the poller is intentionally
+        # quiesced (mirrors TASK 3's guard).
+        if $tg_token_valid && [ ! -f /tmp/claude_auth_alert_sent ] && ! _reauth_in_progress && mcp_server_failed "plugin:telegram:telegram"; then
             tgc=$(cat /tmp/mcp_fail_telegram_count 2>/dev/null); [[ "$tgc" =~ ^[0-9]+$ ]] || tgc=0
             tgc=$((tgc + 1)); [ "$tgc" -gt "$MCP_FAIL_CONFIRM" ] && tgc=$MCP_FAIL_CONFIRM
             echo "$tgc" > /tmp/mcp_fail_telegram_count
@@ -1671,7 +1887,11 @@ elif d.get("ok") is False and d.get("error_code") in (401, 403, 404):
         if [ -n "${CLAUDE_USING_BUNX:-}" ]; then
             log_monitor "bunx-fallback: invoking 'bunx claude auth status' (re-downloads to /tmp; issue #68)"
         fi
-        auth_output=$(timeout 30 $CLAUDE_BIN auth status 2>/dev/null)
+        if command -v taskramen_auth_mode >/dev/null 2>&1 && [ "$(taskramen_auth_mode)" = "login" ]; then
+            auth_output=$(env -u CLAUDE_CODE_OAUTH_TOKEN timeout 30 $CLAUDE_BIN auth status 2>/dev/null)
+        else
+            auth_output=$(timeout 30 $CLAUDE_BIN auth status 2>/dev/null)
+        fi
         auth_exit=$?
         # `claude auth status` exits 1 when simply not logged in but still
         # emits valid JSON ({"loggedIn": false, ...}). Treat exit code as
@@ -1692,40 +1912,63 @@ except Exception:
         # auth_logged_in is now "True" or "False" — proceed with the existing logic.
 
         if [ "$auth_logged_in" = "True" ]; then
+            _was_expired_quiesced=false
+            if [ -f /tmp/claude_auth_alert_sent ] && [ ! -f "$HOME/.claude/channels/telegram/bot.pid" ] \
+               && command -v taskramen_auth_mode >/dev/null 2>&1 && [ "$(taskramen_auth_mode)" = "login" ]; then
+                _was_expired_quiesced=true
+            fi
             log_monitor "TASK=auth STATUS=ok"
-            rm -f /tmp/claude_auth_alert_sent /tmp/claude_reauth_in_progress
+            rm -f /tmp/claude_auth_alert_sent "$REAUTH_IN_PROGRESS_FILE" "$REAUTH_OFFSET_FILE" "$REAUTH_REMIND_STAMP"
+            if $_was_expired_quiesced; then
+                log_monitor "TASK=auth STATUS=ok DETAILS=\"interactive login (#6) recovered externally; restarting claudebot to restore Telegram poller\""
+                send_tg "✅ Your Claude login is active again — restarting assistant to restore Telegram..."
+                stamp_planned_restart
+                if [[ -f /.dockerenv || "${CONTAINER:-}" == "true" ]]; then
+                    tmux -L claudebot kill-session -t claudebot 2>/dev/null || true
+                    sleep 2
+                    export CLAUDEBOT_LOG="${CLAUDEBOT_LOG:-/tmp/claudebot.log}"
+                    tmux -L claudebot new-session -d -s claudebot "$CLAUDE_HOME/core/run.sh"
+                    tmux -L claudebot pipe-pane -t claudebot "cat >> $CLAUDEBOT_LOG"
+                else
+                    sudo systemctl restart claudebot.service
+                fi
+                _reset_dialog_state
+                sleep 15
+                continue
+            fi
         elif command -v taskramen_auth_mode >/dev/null 2>&1 && [ "$(taskramen_auth_mode)" = "login" ]; then
             # ── Interactive-login (#6) mode — do NOT fall through to the legacy
             # setup-token reauth in the `else` below. That block drives
             # `claude setup-token` and rewrites CLAUDE_CODE_OAUTH_TOKEN back into
             # .env, which silently reverts the system to headless-token auth (#5)
-            # and drops claude.ai connectors (issue #356). Re-establishing a #6
-            # login needs the user to approve in a browser, so we just alert here
-            # rather than auto-running setup-token.
-            #
-            # We emit the EXISTING "expired" status (not a new one) so the Windows
-            # tray needs no changes: its auth-degraded detection and its "Repair →
-            # Reauthenticate Claude" action already react to STATUS=expired, and
-            # claude_auth() is now auth-mode aware — in login mode it delegates to
-            # install/claude-login.sh, so that one tray action does the right thing
-            # for both auth paths.
+            # and drops claude.ai connectors (issue #356). Instead, quiesce
+            # Claude's Telegram poller so monitor.sh can listen directly for the
+            # user's "reauth" reply on Telegram (and launch the existing
+            # `claude_auth login` flow on demand), while keeping tray re-auth
+            # working identically via STATUS=expired.
             #
             # IMPORTANT: log STATUS=expired on EVERY cycle, NOT just the first.
             # The tray reads only `tail -n 50 /tmp/monitor.log` and keeps the
-            # LAST-seen status per task. While login is expired this branch emits
-            # no STATUS=ok, but every healthy cycle still emits ~7-10 OTHER
-            # TASK=… ok lines; a single one-shot "expired" line would scroll out
-            # of the 50-line window within tens of minutes, leaving no `auth`
-            # entry and silently flipping the tray back to green while the login
-            # is still dead. Re-logging each cycle keeps the tail truthful. (The
-            # token-mode `else` path stays fresh for free because it re-logs ok
-            # every healthy cycle and a terminal ok/reauth_fail during reauth.)
-            # Only the Telegram alert is throttled by the sentinel, which is
-            # cleared on the next STATUS=ok (above).
-            log_monitor "TASK=auth STATUS=expired DETAILS=\"interactive login (#6) expired; no setup-token fallback\""
+            # LAST-seen status per task. Re-logging here (and in the 60s reauth
+            # listener block below) keeps the tray tail truthful while expired.
             if [ ! -f /tmp/claude_auth_alert_sent ]; then
-                send_tg "⚠️ Your Claude login appears to have expired. Re-authenticate via the tray (Repair → Reauthenticate Claude) or run install/claude-login.sh."
-                touch /tmp/claude_auth_alert_sent
+                # Confirm before quiescing the Telegram poller: a single transient
+                # `loggedIn: false` blip must not take the bot offline.
+                sleep 5
+                confirm_logged_in=$(_probe_login_auth_status)
+                if [ "$confirm_logged_in" = "True" ]; then
+                    log_monitor "TASK=auth STATUS=ok DETAILS=\"transient loggedIn:false cleared on confirmation check\""
+                elif [ "$confirm_logged_in" != "False" ]; then
+                    log_monitor "TASK=auth STATUS=skip DETAILS=\"auth confirmation inconclusive — deferring quiesce\""
+                else
+                    log_monitor "TASK=auth STATUS=expired DETAILS=\"interactive login (#6) confirmed expired; awaiting 'reauth' or tray\""
+                    touch /tmp/claude_auth_alert_sent
+                    _quiesce_tg_poller
+                    _reauth_init_offset
+                    send_tg "⚠️ Your Claude login appears to have expired. Reply *reauth* here whenever you're ready to re-authenticate (or use the tray: Repair → Reauthenticate Claude)."
+                fi
+            else
+                log_monitor "TASK=auth STATUS=expired DETAILS=\"interactive login (#6) expired; awaiting 'reauth' or tray\""
             fi
         else
             # Sentinel: don't retry re-auth if already attempted and user didn't respond
@@ -1733,7 +1976,7 @@ except Exception:
                 log_monitor "TASK=auth STATUS=expired DETAILS=\"starting re-auth\""
                 send_tg "⚠️ Claude auth expired. Starting re-authentication..."
                 touch /tmp/claude_auth_alert_sent
-                touch /tmp/claude_reauth_in_progress
+                _reauth_mark_in_progress
 
                 # ── Stop claudebot (can't work without auth) ──
                 # Stopped ONCE before the retry loop; restarted ONCE after,
@@ -2066,6 +2309,82 @@ if next_off is not None:
                 fi
             fi
         fi
+        fi
+    fi
+
+    # --- TASK 5b: TELEGRAM `reauth` LISTENER (login mode expiry) ---
+    # Runs every 60s iteration while interactive login (#6) is known expired and
+    # no live reauth flow (tray or monitor) is currently active. Captures the
+    # user's "reauth" reply directly from Telegram without Claude, then invokes
+    # the existing install/claude-auth.sh (`claude_auth login`) pathway. Also
+    # rechecks auth every ~5 min ($do_expensive) so an external sign-in (e.g.
+    # terminal) or transient expiry recovers promptly instead of waiting an hour.
+    if [ -f /tmp/claude_auth_alert_sent ] \
+       && ! _reauth_in_progress \
+       && command -v taskramen_auth_mode >/dev/null 2>&1 \
+       && [ "$(taskramen_auth_mode)" = "login" ]; then
+        if ! $do_auth_check && $do_expensive && [ -n "$CLAUDE_BIN" ] && [ "$(_probe_login_auth_status)" = "True" ]; then
+            rm -f /tmp/claude_auth_alert_sent "$REAUTH_IN_PROGRESS_FILE" "$REAUTH_OFFSET_FILE" "$REAUTH_REMIND_STAMP"
+            log_monitor "TASK=auth STATUS=ok DETAILS=\"interactive login (#6) valid again on 5-min recheck; restarting claudebot to restore Telegram poller\""
+            send_tg "✅ Your Claude login is active again — restarting assistant to restore Telegram..."
+            stamp_planned_restart
+            if [[ -f /.dockerenv || "${CONTAINER:-}" == "true" ]]; then
+                tmux -L claudebot kill-session -t claudebot 2>/dev/null || true
+                sleep 2
+                export CLAUDEBOT_LOG="${CLAUDEBOT_LOG:-/tmp/claudebot.log}"
+                tmux -L claudebot new-session -d -s claudebot "$CLAUDE_HOME/core/run.sh"
+                tmux -L claudebot pipe-pane -t claudebot "cat >> $CLAUDEBOT_LOG"
+            else
+                sudo systemctl restart claudebot.service
+            fi
+            _reset_dialog_state
+            sleep 15
+            continue
+        fi
+        # Keep STATUS=expired fresh in the tray's 50-line monitor.log tail
+        # every cycle (not just on the hourly do_auth_check cycle).
+        log_monitor "TASK=auth STATUS=expired DETAILS=\"interactive login (#6) expired; awaiting 'reauth' or tray\""
+        if $tg_token_valid && _reauth_poll_trigger; then
+            log_monitor "TASK=auth STATUS=reauth_progress DETAILS=\"user triggered reauth via Telegram\""
+            send_tg "🔄 Starting Claude re-authentication — sending your sign-in link shortly..."
+            _reauth_mark_in_progress
+            reauth_rc=0
+            (
+                export CLAUDE_HOME
+                export CLAUDE_AUTH_AUTO=1
+                export CLAUDE_AUTH_MAX_ATTEMPTS=3
+                export CLAUDE_AUTH_TIMEOUT=600
+                export CLAUDE_AUTH_SKIP_RESTART=1
+                # shellcheck source=/dev/null
+                source "$CLAUDE_HOME/install/ui.sh"
+                # shellcheck source=/dev/null
+                source "$CLAUDE_HOME/install/utils.sh"
+                # shellcheck source=/dev/null
+                source "$CLAUDE_HOME/install/claude-auth.sh"
+                claude_auth login
+            ) || reauth_rc=$?
+            if [ "$reauth_rc" -eq 0 ]; then
+                rm -f /tmp/claude_auth_alert_sent "$REAUTH_IN_PROGRESS_FILE" "$REAUTH_OFFSET_FILE" "$REAUTH_REMIND_STAMP"
+                log_monitor "TASK=auth STATUS=reauth_success DETAILS=\"interactive login (#6) re-authenticated via Telegram\""
+                stamp_planned_restart
+                if [[ -f /.dockerenv || "${CONTAINER:-}" == "true" ]]; then
+                    tmux -L claudebot kill-session -t claudebot 2>/dev/null || true
+                    sleep 2
+                    export CLAUDEBOT_LOG="${CLAUDEBOT_LOG:-/tmp/claudebot.log}"
+                    tmux -L claudebot new-session -d -s claudebot "$CLAUDE_HOME/core/run.sh"
+                    tmux -L claudebot pipe-pane -t claudebot "cat >> $CLAUDEBOT_LOG"
+                else
+                    sudo systemctl restart claudebot.service
+                fi
+                _reset_dialog_state
+                sleep 15
+                continue
+            else
+                rm -f "$REAUTH_IN_PROGRESS_FILE"
+                _reauth_init_offset
+                log_monitor "TASK=auth STATUS=reauth_fail DETAILS=\"telegram-triggered login reauth did not complete (rc=$reauth_rc)\""
+                log_monitor "TASK=auth STATUS=expired DETAILS=\"interactive login (#6) expired; awaiting 'reauth' or tray\""
+            fi
         fi
     fi
 
