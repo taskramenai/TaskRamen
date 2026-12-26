@@ -882,6 +882,163 @@ _reset_dialog_state() {
     dialog_prev_pane=""
 }
 
+# ── Emergency Telegram force-restart (bypasses Claude) ────────────────────────
+# Primary path: core/patch-tg-plugin.sh patches Anthropic's Telegram plugin
+# (bun server.ts — an independent OS process from Claude) to write
+# $FORCE_RESTART_FLAG whenever an allowlisted sender sends the trigger phrase
+# (default: "restartforce321", configurable via FORCE_RESTART_TRIGGER in .env;
+# set empty to disable).
+# Fallback path: if the Telegram plugin itself is dead/missing (nobody holds
+# getUpdates) and no reauth is running, _poll_dead_poller_force_restart peeks
+# non-blocking getUpdates?timeout=0 for the trigger phrase from TELEGRAM_CHAT_ID
+# WITHOUT acknowledging unrelated queued messages (so normal messages remain
+# queued for Claude once it recovers).
+FORCE_RESTART_FLAG="${FORCE_RESTART_FLAG:-/tmp/claude_force_restart_requested}"
+FORCE_RESTART_LAST="${FORCE_RESTART_LAST:-/tmp/claude_force_restart_last}"
+FORCE_RESTART_COOLDOWN="${FORCE_RESTART_COOLDOWN:-60}"
+FORCE_RESTART_OFFSET_FILE="${FORCE_RESTART_OFFSET_FILE:-/tmp/claude_force_restart_offset}"
+
+_force_restart_trigger() {
+    local raw
+    if [[ -n "${FORCE_RESTART_TRIGGER+x}" ]]; then
+        raw="$FORCE_RESTART_TRIGGER"
+    else
+        raw="restartforce321"
+    fi
+    printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# Sleep up to $1 seconds in 5s slices, returning 0 immediately if
+# $FORCE_RESTART_FLAG appears (or 1 if the full sleep elapsed).
+_sleep_or_force_restart() {
+    local remaining="${1:-60}" step
+    while [ "$remaining" -gt 0 ]; do
+        [ -f "$FORCE_RESTART_FLAG" ] && return 0
+        step=5
+        [ "$remaining" -lt "$step" ] && step="$remaining"
+        sleep "$step"
+        remaining=$((remaining - step))
+    done
+    [ -f "$FORCE_RESTART_FLAG" ] && return 0
+    return 1
+}
+
+# True (0) when a live Telegram plugin poller (server.ts) is running.
+_tg_poller_alive() {
+    local pid_file="$HOME/.claude/channels/telegram/bot.pid" pid
+    if [[ -f "$pid_file" ]]; then
+        pid=$(cat "$pid_file" 2>/dev/null | tr -d '[:space:]')
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null \
+           && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "server\.ts"; then
+            return 0
+        fi
+    fi
+    pgrep -f "bun.*telegram.*server\.ts" >/dev/null 2>&1
+}
+
+# Dead-poller fallback: peek getUpdates?timeout=0 ONLY when server.ts is not
+# alive and no reauth is active. Only advances/acknowledges Telegram's offset
+# when the trigger phrase is actually matched, leaving unrelated user messages
+# queued for Claude when it comes back.
+_poll_dead_poller_force_restart() {
+    [ -f "$FORCE_RESTART_FLAG" ] && return 0
+    [ -f /tmp/claude_reauth_in_progress ] && return 1
+    $tg_token_valid || return 1
+    [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]] || return 1
+
+    local trigger
+    trigger=$(_force_restart_trigger)
+    [[ -n "$trigger" ]] || return 1
+
+    _tg_poller_alive && return 1
+
+    local offset=0
+    if [[ -f "$FORCE_RESTART_OFFSET_FILE" ]]; then
+        offset=$(cat "$FORCE_RESTART_OFFSET_FILE" 2>/dev/null | tr -d '[:space:]')
+        [[ "$offset" =~ ^[0-9]+$ ]] || offset=0
+    fi
+
+    local raw http body
+    raw=$(curl -s --max-time 5 -w '\n%{http_code}' \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&offset=${offset}" 2>/dev/null) || return 1
+    http=$(printf '%s\n' "$raw" | tail -n 1)
+    body=$(printf '%s\n' "$raw" | sed '$d')
+    [[ "$http" == "200" ]] || return 1
+
+    local hit_off
+    hit_off=$(printf '%s' "$body" | TG_CHAT_ID="${TELEGRAM_CHAT_ID}" FR_TRIGGER="$trigger" python3 -c '
+import json, os, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit()
+if not isinstance(d, dict) or d.get("ok") is not True:
+    sys.exit()
+want = os.environ.get("TG_CHAT_ID", "").strip()
+trig = os.environ.get("FR_TRIGGER", "").strip().lower()
+if not trig:
+    sys.exit()
+matched_off = None
+for upd in d.get("result") or []:
+    if not (isinstance(upd, dict) and isinstance(upd.get("update_id"), int)):
+        continue
+    msg = upd.get("message") or upd.get("channel_post")
+    if not (isinstance(msg, dict) and isinstance(msg.get("text"), str)):
+        continue
+    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+    if str(chat.get("id")) != want:
+        continue
+    if msg["text"].strip().lower() == trig:
+        matched_off = upd["update_id"] + 1
+if matched_off is not None:
+    print(matched_off)
+' 2>/dev/null) || true
+
+    if [[ "$hit_off" =~ ^[0-9]+$ ]]; then
+        echo "$hit_off" > "$FORCE_RESTART_OFFSET_FILE" 2>/dev/null || true
+        curl -s --max-time 5 \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=0&offset=${hit_off}" \
+            >/dev/null 2>&1 || true
+        date +%s > "$FORCE_RESTART_FLAG" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# Consume $FORCE_RESTART_FLAG and dispatch the existing `core/restart.sh all`
+# routine (Claude + Chrome). Returns 0 when a restart was dispatched, 1 else.
+_handle_force_restart() {
+    [ -f "$FORCE_RESTART_FLAG" ] || return 1
+    rm -f "$FORCE_RESTART_FLAG" 2>/dev/null || true
+
+    local now last
+    now=$(date +%s)
+    last=$(cat "$FORCE_RESTART_LAST" 2>/dev/null); [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    if [ $((now - last)) -lt "$FORCE_RESTART_COOLDOWN" ]; then
+        log_monitor "TASK=force_restart STATUS=cooldown DETAILS=\"duplicate trigger suppressed ($((now - last))s < ${FORCE_RESTART_COOLDOWN}s)\""
+        return 1
+    fi
+    echo "$now" > "$FORCE_RESTART_LAST" 2>/dev/null || true
+
+    log_monitor "TASK=force_restart STATUS=triggered DETAILS=\"emergency force-restart requested via Telegram; dispatching core/restart.sh all\""
+    stamp_planned_restart
+    _reset_dialog_state
+
+    # Container edge case: if the claudebot tmux session itself died, restart.sh's
+    # _exit_claude finds no PID and expects run.sh to relaunch it — so recreate
+    # the tmux session first and then bounce Chrome via restart.sh chrome.
+    if [[ -f /.dockerenv || "${CONTAINER:-}" == "true" ]] \
+       && ! tmux -L claudebot has-session -t claudebot 2>/dev/null; then
+        export CLAUDEBOT_LOG="${CLAUDEBOT_LOG:-/tmp/claudebot.log}"
+        tmux -L claudebot new-session -d -s claudebot "$CLAUDE_HOME/core/run.sh"
+        tmux -L claudebot pipe-pane -t claudebot "cat >> $CLAUDEBOT_LOG"
+        bash "$CLAUDE_HOME/core/restart.sh" chrome >/dev/null 2>&1 || true
+    else
+        bash "$CLAUDE_HOME/core/restart.sh" all >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 while true; do
     iter=$((iter + 1))
     # Gated checks fire on the first iteration (catches startup issues)
@@ -907,6 +1064,14 @@ while true; do
         load_env
     else
         [[ -f "$CLAUDE_HOME/.env" ]] && source "$CLAUDE_HOME/.env" || true
+    fi
+
+    # Emergency force-restart check (runs before all other tasks so a stuck
+    # session restarts immediately without waiting for frozen/dialog retries).
+    _poll_dead_poller_force_restart || true
+    if _handle_force_restart; then
+        sleep 15
+        continue
     fi
 
     # Log rotation: keep last 500 lines if file exceeds 1MB
@@ -1234,7 +1399,10 @@ while true; do
         for attempt in 1 2 3 4; do
             log_monitor "TASK=frozen STATUS=warn DETAILS=\"check $attempt/5: $FROZEN_REASON — retrying\""
             send_tg "⚠️ System message - Claude appears frozen (check $attempt/5): $FROZEN_REASON — retrying in 2min"
-            sleep 120
+            if _sleep_or_force_restart 120; then
+                frozen_confirmed=false
+                break
+            fi
             if ! is_frozen; then
                 log_monitor "TASK=frozen STATUS=recovered DETAILS=\"check $attempt/5: Claude responding\""
                 send_tg "✅ System message - Claude is now responding"
@@ -1242,9 +1410,12 @@ while true; do
                 break
             fi
         done
+        [ -f "$FORCE_RESTART_FLAG" ] && continue
         if $frozen_confirmed; then
             send_tg "⚠️ System message - Claude still frozen (check 5/5): $FROZEN_REASON — retrying in 2min"
-            sleep 120
+            if _sleep_or_force_restart 120; then
+                continue
+            fi
             if is_frozen; then
                 log_monitor "TASK=frozen STATUS=restart DETAILS=\"restarting Claude. Reason: $FROZEN_REASON\""
                 send_tg "🚨 System message - restarting Claude. Reason: $FROZEN_REASON"
@@ -2107,5 +2278,5 @@ if next_off is not None:
     # paths (sleep 120 in is_frozen, 5×120s in the frozen retry, REAUTH_TIMEOUT
     # in reauth) still block the loop for minutes during recovery — that is
     # intentional and unchanged.
-    sleep 60
+    _sleep_or_force_restart 60 || true
 done

@@ -472,6 +472,10 @@ while true; do
     _wait_tg_longpoll_released
     _kill_stale_agent_watchers
 
+    # Ensure the cached Telegram plugin has TaskRamen's emergency force-restart
+    # intercept (idempotent, non-fatal; covers fresh plugin installs/updates).
+    [[ -x "$CLAUDE_HOME/core/patch-tg-plugin.sh" ]] && "$CLAUDE_HOME/core/patch-tg-plugin.sh" || true
+
     # Start each session with a fresh MCP debug log so a previous session's
     # connection failure can't linger and false-trip monitor.sh TASK 8 (#348).
     : > "$MCP_DEBUG_LOG" 2>/dev/null || true

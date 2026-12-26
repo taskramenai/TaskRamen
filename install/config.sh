@@ -479,6 +479,8 @@ json.dump(data, open(path, 'w'), indent=2)
         else
             ui_warn "Telegram plugin dependencies broken — the telegram MCP may fail to connect. Manual fix: cd ${tg_cache_dir%/} && rm -rf node_modules ~/.bun/install/cache && bun install --force"
         fi
+        # Patch emergency force-restart intercept into cached server.ts (idempotent).
+        [[ -x "$CLAUDE_HOME/core/patch-tg-plugin.sh" ]] && "$CLAUDE_HOME/core/patch-tg-plugin.sh" "${tg_cache_dir%/}/server.ts" >/dev/null 2>&1 || true
     fi
 
     # ── Install webhook channel MCP server ────────────────────────────────────
