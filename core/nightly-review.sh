@@ -140,21 +140,29 @@ When finished, send the user a Telegram message: '✅ Nightly review complete --
 REVIEW_WAIT_SECS="${REVIEW_WAIT_SECS:-600}"   # 10 minutes
 sleep "$REVIEW_WAIT_SECS"
 
-# Step 3 — stop Claude (run.sh while-loop will restart it in 5s), then wait
-# until the relaunched instance is verifiably healthy before touching Chrome.
-# _exit_claude / _wait_claudebot_ready come from core/restart-lib.sh (sourced
-# above). On a wait timeout we still proceed to restart Chrome.
-# _exit_claude verifies the kill; on failure skip the health wait — it would
-# only greenlight the never-restarted old instance (see restart-lib.sh for
-# why kill instead of /exit — issue #448) — and tell the user: on this path
-# run.sh never relaunches, so no "Claude started" ever arrives and the log
-# file is the only other place the failure would be visible.
-if _exit_claude; then
-    _wait_claudebot_ready || echo "[nightly] proceeding to restart Chrome anyway"
-else
-    echo "[nightly] ERROR: Claude session could not be stopped; proceeding to restart Chrome anyway"
-    _notify "⚠️ Nightly maintenance: the Claude session could not be stopped, so Claude was NOT restarted. Chrome will still be restarted."
+# Step 3 & 4 — serialize with core/restart.sh via the shared restart lock so a
+# manual/force restart cannot overlap the nightly Claude + Chrome bounce. `-o`
+# closes the lock fd before exec'ing the sub-shell so detached Chrome/Xvfb never
+# inherits the lock.
+export CLAUDE_HOME HOME TMUX_SESSION RESTART_LOG_TAG TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
+RESTART_LOCK="${RESTART_LOCK:-/tmp/claude_restart.lock}"
+flock -o -w 300 -E 99 "$RESTART_LOCK" bash -c '
+    source "$CLAUDE_HOME/core/restart-lib.sh"
+    _notify() {
+        curl -s --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+             -d chat_id="${TELEGRAM_CHAT_ID}" \
+             --data-urlencode "text=$1" >/dev/null 2>&1
+    }
+    if _exit_claude; then
+        _wait_claudebot_ready || echo "[nightly] proceeding to restart Chrome anyway"
+    else
+        echo "[nightly] ERROR: Claude session could not be stopped; proceeding to restart Chrome anyway"
+        _notify "⚠️ Nightly maintenance: the Claude session could not be stopped, so Claude was NOT restarted. Chrome will still be restarted."
+    fi
+    _restart_chrome
+'
+_nightly_rc=$?
+if [ "$_nightly_rc" -eq 99 ]; then
+    echo "[nightly] Skipped restart: another restart held $RESTART_LOCK for >300s"
+    _notify "⚠️ Nightly maintenance skipped restart because another restart was already in progress."
 fi
-
-# Step 4 — restart Chrome (clears accumulated tabs/memory for a fresh session)
-_restart_chrome
